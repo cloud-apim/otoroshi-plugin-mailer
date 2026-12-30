@@ -162,7 +162,12 @@ class MailerEndpoint extends NgBackendCall {
     props.put(s"mail.${protocol}.host", config.host)
     config.port.foreach(port => props.put(s"mail.${protocol}.port", port))
     props.put(s"mail.${protocol}.starttls.enable", config.starttlsEnabled)
+    props.put(s"mail.${protocol}.starttls.required", config.starttlsEnabled)
+    props.put(s"mail.${protocol}.ssl.checkserveridentity", true)
     props.put(s"mail.${protocol}.auth", config.auth)
+    props.put(s"mail.${protocol}.connectiontimeout", 30000)
+    props.put(s"mail.${protocol}.timeout", 120000)
+    props.put(s"mail.${protocol}.writetimeout", 120000)
 
     val session = Session.getInstance(props, null)
     val msg     = new MimeMessage(session)

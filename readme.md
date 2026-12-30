@@ -45,12 +45,12 @@ the configuration of the `Mailer endpoint` plugin is the following
 
 ```javascript
 {
-  "host": "smtp.my.host", // the smtp server hostname
+  "host": "smtp.my.host", // the smtp server hostname. with TLS or STARTTLS, it has to be one of the names of the server certificate
   "port": 465, // the smtp server port
   "user": "foo@my.host", // an optional username if authentication is enabled
   "password": "xxxx", // an optional password if authentication is enabled
   "auth": true, // enable authentication
-  "starttls_enabled": true, // opportunistic TLS upgrade on plain text connection
+  "starttls_enabled": true, // TLS upgrade on plain text connection, the server has to support it. not used if smtps is enabled
   "smtps": true, // use TLS to contact the server
   "max_retries": 5 // number of retries when email sending fails
 }
