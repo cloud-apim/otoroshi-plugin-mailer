@@ -52,7 +52,8 @@ the configuration of the `Mailer endpoint` plugin is the following
   "auth": true, // enable authentication
   "starttls_enabled": true, // TLS upgrade on plain text connection, the server has to support it. not used if smtps is enabled
   "smtps": true, // use TLS to contact the server
-  "max_retries": 5 // number of retries when email sending fails
+  "max_retries": 5, // number of retries when email sending fails
+  "max_body_size": 33554432 // max size of the request body, in bytes (32 MB by default)
 }
 ```
 
@@ -113,6 +114,8 @@ $ curl -X POST -H 'Content-Type: application/json' http://mailer.oto.tools:8080/
 ### responses
 
 * status code 200 - `{ "queued": true }`: the email has been queued and will be sent soon
+* status code 413 - `{ "queued": false, "error": "xxxx" }`: the request body is larger than `max_body_size`, the email won't be sent
+* status code 503 - `{ "queued": false, "error": "xxxx" }`: too many emails are waiting to be sent, try again later
 * status code 500 - `{ "queued": false, "error": "xxxx" }`: an error occurred, the email won't be sent
 
 ## Otoroshi events
@@ -145,7 +148,8 @@ when an email is sent, an alert will be generated on the otoroshi instance that 
       "auth": true,
       "starttls_enabled": true,
       "smtps": true,
-      "max_retries": 5
+      "max_retries": 5,
+      "max_body_size": 33554432
     },
     "try_count" : 0,
     "attachments" : [
@@ -193,7 +197,8 @@ when the plugin will fail to send an email, the following alert will be generate
       "auth": true,
       "starttls_enabled": true,
       "smtps": true,
-      "max_retries": 5
+      "max_retries": 5,
+      "max_body_size": 33554432
     },
     "try_count" : 5,
     "attachments" : [

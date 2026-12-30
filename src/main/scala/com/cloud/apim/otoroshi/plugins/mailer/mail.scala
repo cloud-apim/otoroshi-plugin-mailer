@@ -1,7 +1,7 @@
 package otoroshi_plugins.com.cloud.apim.otoroshi.plugins.mailer
 
-import org.apache.pekko.stream.scaladsl.{Keep, Sink, Source, SourceQueueWithComplete}
-import org.apache.pekko.stream.{Materializer, OverflowStrategy, QueueOfferResult}
+import org.apache.pekko.stream.scaladsl.{Keep, Sink, Source}
+import org.apache.pekko.stream.{BoundedSourceQueue, Materializer, QueueOfferResult, StreamLimitReachedException}
 import org.apache.pekko.util.ByteString
 import com.sun.mail.smtp.SMTPTransport
 import org.joda.time.DateTime
@@ -15,7 +15,7 @@ import play.api.mvc.Results
 
 import java.util.{Properties, UUID}
 import java.util.concurrent.Executors
-import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.atomic.{AtomicLong, AtomicReference}
 import javax.activation.DataHandler
 import javax.mail.internet.{InternetAddress, MimeBodyPart, MimeMessage, MimeMultipart}
 import javax.mail.util.ByteArrayDataSource
@@ -32,11 +32,13 @@ case class MailerApiConfiguration(
   starttlsEnabled: Boolean = false,
   smtps: Boolean = true,
   maxRetries: Int = 5,
+  maxBodySize: Long = MailerApiConfiguration.defaultMaxBodySize,
 ) extends NgPluginConfig {
   def json: JsValue = MailerApiConfiguration.format.writes(this)
 }
 
 object MailerApiConfiguration {
+  val defaultMaxBodySize: Long = 32L * 1024L * 1024L
   val default = MailerApiConfiguration("")
   given format: Format[MailerApiConfiguration] = new Format[MailerApiConfiguration] {
     override def writes(o: MailerApiConfiguration): JsValue = Json.obj(
@@ -48,6 +50,7 @@ object MailerApiConfiguration {
       "starttls_enabled" -> o.starttlsEnabled,
       "smtps" -> o.smtps,
       "max_retries" -> o.maxRetries,
+      "max_body_size" -> o.maxBodySize,
     )
     override def reads(json: JsValue): JsResult[MailerApiConfiguration] = Try {
       MailerApiConfiguration(
@@ -59,6 +62,7 @@ object MailerApiConfiguration {
         starttlsEnabled = json.select("starttls_enabled").asOpt[Boolean].getOrElse(false),
         smtps = json.select("smtps").asOpt[Boolean].getOrElse(true),
         maxRetries = json.select("max_retries").asOpt[Int].getOrElse(5),
+        maxBodySize = json.select("max_body_size").asOpt[Long].getOrElse(defaultMaxBodySize),
       )
     } match {
       case Failure(e) => JsError(e.getMessage)
@@ -74,6 +78,7 @@ object MailerApiConfiguration {
     "starttls_enabled",
     "smtps",
     "max_retries",
+    "max_body_size",
   )
   val configSchema = Some(Json.obj(
     "host" -> Json.obj("type" -> "string", "label" -> "Host"),
@@ -84,6 +89,7 @@ object MailerApiConfiguration {
     "starttls_enabled" -> Json.obj("type" -> "bool", "label" -> "StartTLS"),
     "smtps" -> Json.obj("type" -> "bool", "label" -> "TLS"),
     "max_retries" -> Json.obj("type" -> "number", "label" -> "Max retries"),
+    "max_body_size" -> Json.obj("type" -> "number", "label" -> "Max body size (bytes)"),
   ))
 }
 
@@ -100,7 +106,8 @@ case class Mail(
    mimetype: String,
    config: MailerApiConfiguration,
    tryCount: Int,
-   attachments: Seq[MailAttachment]
+   attachments: Seq[MailAttachment],
+   size: Long
 ) {
   def json: JsValue = Json.obj(
     "subject" -> subject,
@@ -137,16 +144,20 @@ class MailerEndpoint extends NgBackendCall {
   override def configSchema: Option[JsObject] = MailerApiConfiguration.configSchema
 
   private val sendingEc = ExecutionContext.fromExecutorService(Executors.newFixedThreadPool(Runtime.getRuntime.availableProcessors() + 1))
-  private val queueRef = new AtomicReference[SourceQueueWithComplete[Mail]]()
+  private val queueRef = new AtomicReference[BoundedSourceQueue[Mail]]()
+
+  // size of the requests whose mail is not sent yet, retries included
+  private val pendingSize = new AtomicLong(0L)
+  private val maxPendingSize = Runtime.getRuntime.maxMemory() / 4
 
   override def start(env: Env): Future[Unit] = {
     env.logger.info("[Cloud APIM] the 'Mailer endpoint' plugin is available !")
     ().vfuture
   }
 
-  private def getQueueRef()(using env: Env): SourceQueueWithComplete[Mail] = queueRef.synchronized {
+  private def getQueueRef()(using env: Env): BoundedSourceQueue[Mail] = queueRef.synchronized {
     if (queueRef.get() == null) {
-      val stream = Source.queue[Mail](128, OverflowStrategy.dropTail).mapAsync(Runtime.getRuntime.availableProcessors() + 1) { mail =>
+      val stream = Source.queue[Mail](128).mapAsync(Runtime.getRuntime.availableProcessors() + 1) { mail =>
         doSendEmail(mail)(using env)
       }
       val queue = stream.toMat(Sink.ignore)(Keep.left).run()(using env.analyticsMaterializer)
@@ -154,6 +165,8 @@ class MailerEndpoint extends NgBackendCall {
     }
     queueRef.get()
   }
+
+  private def release(mail: Mail): Unit = pendingSize.addAndGet(-mail.size)
 
   private def doSendEmail(mail: Mail)(using env: Env): Future[Either[Throwable, Unit]] = {
     val config = mail.config
@@ -207,14 +220,22 @@ class MailerEndpoint extends NgBackendCall {
       .left.map { t =>
         if (mail.tryCount < config.maxRetries) {
           env.logger.error(s"error while trying to send email to ${addresses.mkString(", ")}, retrying ...", t)
-          getQueueRef().offer(mail.copy(tryCount = mail.tryCount + 1))
+          getQueueRef().offer(mail.copy(tryCount = mail.tryCount + 1)) match {
+            case QueueOfferResult.Enqueued => ()
+            case _ =>
+              release(mail)
+              env.logger.error(s"unable to retry email to ${addresses.mkString(", ")}, publishing alert ...")
+              EmailSendingError(UUID.randomUUID().toString, mail).toAnalytics()
+          }
         } else {
+          release(mail)
           env.logger.error(s"error while trying to send email to ${addresses.mkString(", ")}, publishing alert ...", t)
           EmailSendingError(UUID.randomUUID().toString, mail).toAnalytics()
         }
         t
       }
       .map { r =>
+        release(mail)
         env.logger.info(s"email sent to ${addresses.mkString(", ")}")
         EmailSendingSuccess(UUID.randomUUID().toString, mail).toAnalytics()
         r
@@ -222,8 +243,31 @@ class MailerEndpoint extends NgBackendCall {
     }(using sendingEc)
   }
 
-  private def doQueueEmail(value: JsValue, config: MailerApiConfiguration)(using env: Env, ec: ExecutionContext): Future[Either[NgProxyEngineError, BackendCallResponse]] = {
-    getQueueRef().offer(Mail(
+  private def errorResponse(status: Results.Status, error: String): Either[NgProxyEngineError, BackendCallResponse] = {
+    BackendCallResponse(NgPluginHttpResponse.fromResult(status(Json.obj("queued" -> false, "error" -> error))), None).right
+  }
+
+  private def offerEmail(mail: Mail)(using env: Env): Either[NgProxyEngineError, BackendCallResponse] = {
+    if (pendingSize.addAndGet(mail.size) > maxPendingSize) {
+      release(mail)
+      errorResponse(Results.ServiceUnavailable, "too many pending emails")
+    } else {
+      getQueueRef().offer(mail) match {
+        case QueueOfferResult.Enqueued =>
+          BackendCallResponse(NgPluginHttpResponse.fromResult(Results.Ok(Json.obj("queued" -> true))), None).right
+        case result =>
+          release(mail)
+          result match {
+            case QueueOfferResult.QueueClosed => errorResponse(Results.InternalServerError, "queue already closed")
+            case QueueOfferResult.Failure(e)  => errorResponse(Results.InternalServerError, e.getMessage)
+            case _                            => errorResponse(Results.InternalServerError, "email dropped")
+          }
+      }
+    }
+  }
+
+  private def doQueueEmail(value: JsValue, size: Long, config: MailerApiConfiguration)(using env: Env): Either[NgProxyEngineError, BackendCallResponse] = {
+    offerEmail(Mail(
       subject = value.select("subject").asOpt[String].getOrElse("Subject"),
       from = value.select("from").asString,
       to = value.select("to").asOpt[Seq[String]].getOrElse(Seq.empty),
@@ -246,22 +290,18 @@ class MailerEndpoint extends NgBackendCall {
           obj.select("mimetype").asOpt[String].getOrElse("application/octet-stream"),
           obj.select("disposition").asOpt[String].getOrElse("attachment"),
         ))
-      }
-    )).flatMap {
-      case QueueOfferResult.QueueClosed => BackendCallResponse(NgPluginHttpResponse.fromResult(Results.InternalServerError(Json.obj("queued" -> false, "error" -> "queue already closed"))), None).rightf
-      case QueueOfferResult.Dropped => BackendCallResponse(NgPluginHttpResponse.fromResult(Results.InternalServerError(Json.obj("queued" -> false, "error" -> "email dropped"))), None).rightf
-      case QueueOfferResult.Failure(e) => BackendCallResponse(NgPluginHttpResponse.fromResult(Results.InternalServerError(Json.obj("queued" -> false, "error" -> e.getMessage))), None).rightf
-      case QueueOfferResult.Enqueued => BackendCallResponse(NgPluginHttpResponse.fromResult(Results.Ok(Json.obj("queued" -> true))), None).rightf
-    }.recover {
-      case t => BackendCallResponse(NgPluginHttpResponse.fromResult(Results.Ok(Json.obj("enqueue" -> false, "error" -> t.getMessage))), None).right
-    }
+      },
+      size = size
+    ))
   }
 
   override def callBackend(ctx: NgbBackendCallContext, delegates: () => Future[Either[NgProxyEngineError, BackendCallResponse]])(using env: Env, ec: ExecutionContext, mat: Materializer): Future[Either[NgProxyEngineError, BackendCallResponse]] = {
     val config = ctx.cachedConfig(internalName)(MailerApiConfiguration.format).getOrElse(MailerApiConfiguration.default)
     if (ctx.request.method == "POST" && ctx.request.hasBody && ctx.request.contentType.contains("application/json")) {
-      ctx.request.body.runFold(ByteString.empty)(_ ++ _).flatMap { bodyRaw =>
-        doQueueEmail(Json.parse(bodyRaw.utf8String), config)
+      ctx.request.body.limitWeighted(config.maxBodySize)(_.size.toLong).runFold(ByteString.empty)(_ ++ _).map { bodyRaw =>
+        doQueueEmail(Json.parse(bodyRaw.utf8String), bodyRaw.size.toLong, config)
+      }.recover {
+        case _: StreamLimitReachedException => errorResponse(Results.EntityTooLarge, "request body too large")
       }
     } else {
       BackendCallResponse(NgPluginHttpResponse.fromResult(Results.NotFound(Json.obj("error" -> "not found"))), None).rightf
