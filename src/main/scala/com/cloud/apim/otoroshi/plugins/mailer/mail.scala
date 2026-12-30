@@ -1,7 +1,7 @@
 package otoroshi_plugins.com.cloud.apim.otoroshi.plugins.mailer
 
 import org.apache.pekko.stream.scaladsl.{Keep, Sink, Source}
-import org.apache.pekko.stream.{BoundedSourceQueue, Materializer, QueueOfferResult, StreamLimitReachedException}
+import org.apache.pekko.stream.{ActorAttributes, BoundedSourceQueue, Materializer, QueueOfferResult, StreamLimitReachedException, Supervision}
 import org.apache.pekko.util.ByteString
 import com.sun.mail.smtp.SMTPTransport
 import org.joda.time.DateTime
@@ -13,6 +13,7 @@ import otoroshi.utils.syntax.implicits._
 import play.api.libs.json._
 import play.api.mvc.Results
 
+import java.io.OutputStream
 import java.util.{Properties, UUID}
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.{AtomicLong, AtomicReference}
@@ -157,9 +158,9 @@ class MailerEndpoint extends NgBackendCall {
 
   private def getQueueRef()(using env: Env): BoundedSourceQueue[Mail] = queueRef.synchronized {
     if (queueRef.get() == null) {
-      val stream = Source.queue[Mail](128).mapAsync(Runtime.getRuntime.availableProcessors() + 1) { mail =>
+      val stream = Source.queue[Mail](128).mapAsyncUnordered(Runtime.getRuntime.availableProcessors() + 1) { mail =>
         doSendEmail(mail)(using env)
-      }
+      }.withAttributes(ActorAttributes.supervisionStrategy(Supervision.resumingDecider))
       val queue = stream.toMat(Sink.ignore)(Keep.left).run()(using env.analyticsMaterializer)
       queueRef.set(queue)
     }
@@ -168,22 +169,8 @@ class MailerEndpoint extends NgBackendCall {
 
   private def release(mail: Mail): Unit = pendingSize.addAndGet(-mail.size)
 
-  private def doSendEmail(mail: Mail)(using env: Env): Future[Either[Throwable, Unit]] = {
-    val config = mail.config
-    val props    = new Properties()
-    val protocol = if (config.smtps) "smtps" else "smtp"
-    props.put(s"mail.${protocol}.host", config.host)
-    config.port.foreach(port => props.put(s"mail.${protocol}.port", port))
-    props.put(s"mail.${protocol}.starttls.enable", config.starttlsEnabled)
-    props.put(s"mail.${protocol}.starttls.required", config.starttlsEnabled)
-    props.put(s"mail.${protocol}.ssl.checkserveridentity", true)
-    props.put(s"mail.${protocol}.auth", config.auth)
-    props.put(s"mail.${protocol}.connectiontimeout", 30000)
-    props.put(s"mail.${protocol}.timeout", 120000)
-    props.put(s"mail.${protocol}.writetimeout", 120000)
-
-    val session = Session.getInstance(props, null)
-    val msg     = new MimeMessage(session)
+  private def buildMessage(mail: Mail, session: Session): MimeMessage = {
+    val msg = new MimeMessage(session)
     msg.setFrom(new InternetAddress(mail.from))
     mail.to.foreach(to => msg.addRecipient(Message.RecipientType.TO, new InternetAddress(to)))
     mail.cc.foreach(to => msg.addRecipient(Message.RecipientType.CC, new InternetAddress(to)))
@@ -209,36 +196,65 @@ class MailerEndpoint extends NgBackendCall {
       attachments.foreach(att => multipart.addBodyPart(att))
       msg.setContent(multipart)
     }
+    // render it once, so that an invalid content fails here and not in the middle of the smtp exchange
+    msg.saveChanges()
+    msg.writeTo(OutputStream.nullOutputStream())
+    msg
+  }
+
+  private def doSendEmail(mail: Mail)(using env: Env): Future[Either[Throwable, Unit]] = {
+    val config = mail.config
+    val props    = new Properties()
+    val protocol = if (config.smtps) "smtps" else "smtp"
+    props.put(s"mail.${protocol}.host", config.host)
+    config.port.foreach(port => props.put(s"mail.${protocol}.port", port))
+    props.put(s"mail.${protocol}.starttls.enable", config.starttlsEnabled)
+    props.put(s"mail.${protocol}.starttls.required", config.starttlsEnabled)
+    props.put(s"mail.${protocol}.ssl.checkserveridentity", true)
+    props.put(s"mail.${protocol}.auth", config.auth)
+    props.put(s"mail.${protocol}.connectiontimeout", 30000)
+    props.put(s"mail.${protocol}.timeout", 120000)
+    props.put(s"mail.${protocol}.writetimeout", 120000)
+
+    val session   = Session.getInstance(props, null)
     val addresses = mail.to ++ mail.cc ++ mail.bcc
 
+    def fail(message: String, t: Throwable): Unit = {
+      release(mail)
+      env.logger.error(s"${message} to ${addresses.mkString(", ")}, publishing alert ...", t)
+      EmailSendingError(UUID.randomUUID().toString, mail).toAnalytics()
+    }
+
     Future {
-      Using(session.getTransport(protocol).asInstanceOf[SMTPTransport]) { transport =>
-        transport.connect(config.host, config.user.getOrElse(mail.from), config.password.orNull)
-        transport.sendMessage(msg, msg.getAllRecipients)
-      }
-      .toEither
-      .left.map { t =>
-        if (mail.tryCount < config.maxRetries) {
-          env.logger.error(s"error while trying to send email to ${addresses.mkString(", ")}, retrying ...", t)
-          getQueueRef().offer(mail.copy(tryCount = mail.tryCount + 1)) match {
-            case QueueOfferResult.Enqueued => ()
-            case _ =>
-              release(mail)
-              env.logger.error(s"unable to retry email to ${addresses.mkString(", ")}, publishing alert ...")
-              EmailSendingError(UUID.randomUUID().toString, mail).toAnalytics()
+      Try(buildMessage(mail, session)) match {
+        case Failure(t) =>
+          // will never succeed, no need to retry
+          fail("unable to build email", t)
+          Left(t)
+        case Success(msg) =>
+          Using(session.getTransport(protocol).asInstanceOf[SMTPTransport]) { transport =>
+            transport.connect(config.host, config.user.getOrElse(mail.from), config.password.orNull)
+            transport.sendMessage(msg, msg.getAllRecipients)
           }
-        } else {
-          release(mail)
-          env.logger.error(s"error while trying to send email to ${addresses.mkString(", ")}, publishing alert ...", t)
-          EmailSendingError(UUID.randomUUID().toString, mail).toAnalytics()
-        }
-        t
-      }
-      .map { r =>
-        release(mail)
-        env.logger.info(s"email sent to ${addresses.mkString(", ")}")
-        EmailSendingSuccess(UUID.randomUUID().toString, mail).toAnalytics()
-        r
+          .toEither
+          .left.map { t =>
+            if (mail.tryCount < config.maxRetries) {
+              env.logger.error(s"error while trying to send email to ${addresses.mkString(", ")}, retrying ...", t)
+              getQueueRef().offer(mail.copy(tryCount = mail.tryCount + 1)) match {
+                case QueueOfferResult.Enqueued => ()
+                case _ => fail("unable to retry email", t)
+              }
+            } else {
+              fail("error while trying to send email", t)
+            }
+            t
+          }
+          .map { r =>
+            release(mail)
+            env.logger.info(s"email sent to ${addresses.mkString(", ")}")
+            EmailSendingSuccess(UUID.randomUUID().toString, mail).toAnalytics()
+            r
+          }
       }
     }(using sendingEc)
   }
